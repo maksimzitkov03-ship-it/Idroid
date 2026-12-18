@@ -1,6 +1,8 @@
 package com.idroid.launcher
 
 import android.app.Activity
+import android.app.ActivityOptions
+import android.app.Notification
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -14,16 +16,19 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.LayerDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
+import android.service.notification.StatusBarNotification
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -32,6 +37,7 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -47,6 +53,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.viewpager.widget.PagerAdapter
 import androidx.viewpager.widget.ViewPager
 
@@ -97,19 +104,27 @@ class MainActivity : Activity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 28) {
+            val wlp = window.attributes
+            wlp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = wlp
+        }
         WindowCompat.getInsetsController(window, window.decorView).isAppearanceLightStatusBars = false
 
         root = FrameLayout(this)
         home = FrameLayout(this)
         root.addView(home, FrameLayout.LayoutParams(MATCH, MATCH))
         setContentView(root)
+        hideBars()
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            val changed = bars.top != topInset || bars.bottom != bottomInset
-            topInset = bars.top
-            bottomInset = bars.bottom
-            home.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            val bars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())
+            val cut = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val top = maxOf(bars.top, cut.top)
+            val changed = top != topInset
+            topInset = top
+            bottomInset = 0
+            home.setPadding(maxOf(bars.left, cut.left), 0, maxOf(bars.right, cut.right), 0)
             if (changed && apps.isNotEmpty()) build()
             insets
         }
@@ -121,7 +136,11 @@ class MainActivity : Activity() {
                 val dx = e2.x - e1.x
                 if (dy > dp(100) && Math.abs(dy) > Math.abs(dx) * 1.5f) {
                     if (onLibraryPage()) return false
-                    if (e1.x > root.width * 0.66f) showControlCenter() else showSearch()
+                    if (e1.y < root.height * 0.25f) {
+                        if (e1.x > root.width * 0.6f) showControlCenter() else showNotifications()
+                    } else {
+                        showSearch()
+                    }
                     return true
                 }
                 return false
@@ -297,6 +316,10 @@ class MainActivity : Activity() {
 
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
+        col.addView(
+            StatusBarView(this, { showNotifications() }, { showControlCenter() }),
+            lp(MATCH, maxOf(topInset, dp(36)))
+        )
         col.addView(vp, lp(MATCH, 0, 1f))
         val dl = lp(MATCH, WRAP)
         dl.bottomMargin = dp(10)
@@ -310,7 +333,7 @@ class MainActivity : Activity() {
             dock.setPadding(dp(10), dp(12), dp(10), dp(12))
             dockApps.take(4).forEach { dock.addView(cell(it, false), lp(0, WRAP, 1f)) }
             val kl = lp(MATCH, WRAP)
-            kl.setMargins(dp(12), 0, dp(12), dp(8))
+            kl.setMargins(dp(12), 0, dp(12), dp(16))
             col.addView(dock, kl)
         }
 
@@ -431,6 +454,7 @@ class MainActivity : Activity() {
             iv.scaleType = ImageView.ScaleType.FIT_CENTER
         }
         iv.clipRatio(if (prefs.round) 0.5f else 0.225f)
+        iv.elevation = dp(2).toFloat()
         return iv
     }
 
@@ -454,7 +478,7 @@ class MainActivity : Activity() {
             box.addView(tv, l)
         }
         box.isClickable = true
-        box.setOnClickListener { launch(item) }
+        box.setOnClickListener { launch(item, box) }
         if (!item.isSettings) {
             box.setOnLongClickListener {
                 showItemMenu(box, item)
@@ -464,9 +488,12 @@ class MainActivity : Activity() {
         return box
     }
 
-    private fun launch(item: AppItem) {
+    private fun launch(item: AppItem, from: View? = null) {
         try {
-            startActivity(item.intent)
+            val opts = if (from != null && from.width > 0) {
+                ActivityOptions.makeScaleUpAnimation(from, 0, 0, from.width, from.height)
+            } else null
+            startActivity(item.intent, opts?.toBundle())
         } catch (e: Exception) {
             Toast.makeText(this, "Не удалось открыть", Toast.LENGTH_SHORT).show()
         }
@@ -495,16 +522,198 @@ class MainActivity : Activity() {
     private fun closeOverlay() {
         overlay?.let { root.removeView(it) }
         overlay = null
+        NotifService.listener = null
+        setBlur(false)
         try {
             (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
                 .hideSoftInputFromWindow(root.windowToken, 0)
         } catch (e: Exception) { }
     }
 
+
+    // ---------------------------------------------------------------- bars, blur, notifications
+
+    private fun hideBars() {
+        val ic = WindowCompat.getInsetsController(window, window.decorView)
+        ic.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        ic.hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideBars()
+    }
+
+    private fun setBlur(on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                window.setBackgroundBlurRadius(if (on) 90 else 0)
+            } catch (e: Exception) { }
+        }
+    }
+
+    private fun showNotifications() {
+        if (overlay != null) return
+        setBlur(true)
+        val v = FrameLayout(this)
+        v.setBackgroundColor(0x80000000.toInt())
+        v.setOnClickListener { closeOverlay() }
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(16), topInset + dp(24), dp(16), dp(16))
+
+        val time = TextClock(this)
+        time.format24Hour = "HH:mm"
+        time.format12Hour = "HH:mm"
+        time.textSize = 64f
+        time.gravity = Gravity.CENTER
+        time.setTextColor(Color.WHITE)
+        time.typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        col.addView(time, lp(MATCH, WRAP))
+
+        val date = TextClock(this)
+        date.format24Hour = "EEEE, d MMMM"
+        date.format12Hour = "EEEE, d MMMM"
+        date.textSize = 18f
+        date.gravity = Gravity.CENTER
+        date.setTextColor(Color.WHITE)
+        col.addView(date, lp(MATCH, WRAP))
+
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        val sv = ScrollView(this)
+        sv.addView(list, ViewGroup.LayoutParams(MATCH, WRAP))
+        val sl = lp(MATCH, 0, 1f)
+        sl.topMargin = dp(20)
+        col.addView(sv, sl)
+
+        v.addView(col, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay = v
+        fillNotifications(list)
+        NotifService.listener = {
+            runOnUiThread { if (overlay === v) fillNotifications(list) }
+        }
+    }
+
+    private fun fillNotifications(list: LinearLayout) {
+        list.removeAllViews()
+        val svc = NotifService.instance
+        if (svc == null) {
+            val b = TextView(this)
+            b.text = "Чтобы здесь были уведомления, нужно разрешить доступ.\nНажмите, чтобы открыть настройки."
+            b.textSize = 15f
+            b.setTextColor(Color.WHITE)
+            b.gravity = Gravity.CENTER
+            b.background = roundRect(0x55222222, dp(20))
+            b.setPadding(dp(16), dp(18), dp(16), dp(18))
+            b.setOnClickListener {
+                closeOverlay()
+                try {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                } catch (e: Exception) { }
+            }
+            list.addView(b, lp(MATCH, WRAP))
+            return
+        }
+        val items = try { svc.activeNotifications.toList() } catch (e: Exception) { emptyList() }
+        val shown = items
+            .filter { (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0 && it.packageName != packageName }
+            .sortedByDescending { it.postTime }
+        if (shown.isEmpty()) {
+            val t = TextView(this)
+            t.text = "Нет уведомлений"
+            t.textSize = 16f
+            t.setTextColor(0xB3FFFFFF.toInt())
+            t.gravity = Gravity.CENTER
+            t.setPadding(0, dp(40), 0, 0)
+            list.addView(t, lp(MATCH, WRAP))
+            return
+        }
+        for (sbn in shown) {
+            val l = lp(MATCH, WRAP)
+            l.bottomMargin = dp(8)
+            list.addView(notifCard(sbn), l)
+        }
+        val clear = TextView(this)
+        clear.text = "Очистить всё"
+        clear.textSize = 15f
+        clear.setTextColor(Color.WHITE)
+        clear.gravity = Gravity.CENTER
+        clear.background = roundRect(0x55222222, dp(20))
+        clear.setPadding(dp(16), dp(12), dp(16), dp(12))
+        clear.setOnClickListener {
+            try { svc.cancelAllNotifications() } catch (e: Exception) { }
+        }
+        val cl = lp(MATCH, WRAP)
+        cl.topMargin = dp(8)
+        list.addView(clear, cl)
+    }
+
+    private fun notifCard(sbn: StatusBarNotification): View {
+        val n = sbn.notification
+        val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+        val pm = packageManager
+        val appName = try {
+            pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
+        } catch (e: Exception) { sbn.packageName }
+        val icon: Drawable = try {
+            pm.getApplicationIcon(sbn.packageName)
+        } catch (e: Exception) { ColorDrawable(Color.GRAY) }
+
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.HORIZONTAL
+        card.gravity = Gravity.CENTER_VERTICAL
+        card.background = roundRect(0x55222222, dp(20))
+        card.setPadding(dp(14), dp(12), dp(14), dp(12))
+        val s = dp(40)
+        card.addView(styledIcon(AppItem(appName, sbn.packageName, icon, Intent()), s), lp(s, s))
+
+        val tcol = LinearLayout(this)
+        tcol.orientation = LinearLayout.VERTICAL
+        val a = TextView(this)
+        a.text = appName.uppercase()
+        a.textSize = 11f
+        a.setTextColor(0xB3FFFFFF.toInt())
+        a.maxLines = 1
+        tcol.addView(a)
+        val t1 = TextView(this)
+        t1.text = title
+        t1.textSize = 15f
+        t1.setTypeface(null, Typeface.BOLD)
+        t1.setTextColor(Color.WHITE)
+        t1.maxLines = 1
+        t1.ellipsize = TextUtils.TruncateAt.END
+        tcol.addView(t1)
+        val t2 = TextView(this)
+        t2.text = text
+        t2.textSize = 14f
+        t2.setTextColor(0xE6FFFFFF.toInt())
+        t2.maxLines = 2
+        t2.ellipsize = TextUtils.TruncateAt.END
+        tcol.addView(t2)
+        val tl = lp(0, WRAP, 1f)
+        tl.marginStart = dp(12)
+        card.addView(tcol, tl)
+
+        card.setOnClickListener {
+            try { n.contentIntent?.send() } catch (e: Exception) { }
+            closeOverlay()
+        }
+        card.setOnLongClickListener {
+            NotifService.instance?.cancelNotification(sbn.key)
+            true
+        }
+        return card
+    }
+
     private fun showSearch() {
         if (overlay != null) return
         val v = FrameLayout(this)
-        v.setBackgroundColor(0xCC000000.toInt())
+        setBlur(true)
+        v.setBackgroundColor(0x99000000.toInt())
         v.isClickable = true
 
         val col = LinearLayout(this)
@@ -567,7 +776,7 @@ class MainActivity : Activity() {
         val l = lp(WRAP, WRAP)
         l.marginStart = dp(14)
         r.addView(t, l)
-        r.setOnClickListener { launch(item) }
+        r.setOnClickListener { launch(item, r) }
         return r
     }
 
@@ -656,7 +865,8 @@ class MainActivity : Activity() {
     private fun showControlCenter() {
         if (overlay != null) return
         val v = FrameLayout(this)
-        v.setBackgroundColor(0xB3000000.toInt())
+        setBlur(true)
+        v.setBackgroundColor(0x80000000.toInt())
         v.setOnClickListener { closeOverlay() }
 
         val col = LinearLayout(this)

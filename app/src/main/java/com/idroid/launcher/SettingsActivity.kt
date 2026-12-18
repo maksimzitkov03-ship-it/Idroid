@@ -193,9 +193,16 @@ class SettingsActivity : Activity() {
             }
         )))
 
+        content.addView(section(listOf(
+            navRow("\uD83D\uDD14", cRedAlert, "Доступ к уведомлениям (шторка)") {
+                sys(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            }
+        )))
+
         val hint = TextView(this)
-        hint.text = "Свайп вниз по главному экрану: поиск. Свайп вниз справа: пункт управления. " +
-            "Последняя страница: библиотека приложений. Долгое нажатие на иконку: меню."
+        hint.text = "Верхняя панель слева или свайп вниз слева сверху: уведомления. " +
+            "Справа сверху: пункт управления. Свайп вниз посередине экрана: поиск. " +
+            "Последняя страница: библиотека приложений. Чтобы выйти из лаунчера, потяните вверх от нижнего края и нажмите «Домой»."
         hint.textSize = 13f
         hint.setTextColor(gray)
         hint.setPadding(dp(32), dp(8), dp(32), dp(8))
